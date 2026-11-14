@@ -1782,10 +1782,34 @@ export function apply(ctx, config = {}) {
     console.error('[dsh-agent-dispatch] provider-catalog-updated 订阅失败（旧版 product-subagents?）:', err.message)
   }
 
-  /** 已注册的 subagent provider 名（宿主 ctx.subagents.list()）；老宿主无此方法时空数组 */
+  // v1.12.32：0.2.2-rc.2 移除了 ctx.subagents.list()（provider 枚举不再是公开方法）。
+  // 改为「事件维护的集合 + 运行时 registry 兜底」：
+  //   · 'subagent/provider-added' / 'subagent/provider-removed' 是 0.2.x 的公开事件面，
+  //     插件注册/卸载 provider 时都会触发（spawn / fork / acp / 产品代理…）；
+  //   · 事件只在插件加载后触发，所以再读一次运行时的 providers Map（实例字段，非
+  //     #private；只读 keys，读不到/形状不符就跳过）补上启动前已注册的 provider。
+  // 都拿不到时返回空数组——客户端会退回 product-subagents 的缓存目录，不会崩。
+  const subagentProviderNames = new Set()
+  try {
+    ctx.on('subagent/provider-added', (provider) => {
+      const name = provider && provider.name
+      if (typeof name === 'string' && name !== '') subagentProviderNames.add(name)
+    })
+    ctx.on('subagent/provider-removed', (name) => {
+      if (typeof name === 'string') subagentProviderNames.delete(name)
+    })
+  } catch { /* 旧宿主没有这两个事件：下面 list() 兜底 */ }
+
+  /** 已注册的 subagent provider 名；宿主拿不到枚举时返回空数组 */
   const readSubagentProviders = () => {
     try {
-      return strArr(ctx.subagents?.list?.())
+      const svc = ctx.subagents
+      if (typeof svc?.list === 'function') return strArr(svc.list()) // ≤0.2.2-rc.1
+      const providers = svc?.providers
+      if (providers instanceof Map) {
+        for (const name of providers.keys()) subagentProviderNames.add(name)
+      }
+      return [...subagentProviderNames]
     } catch {
       return []
     }
