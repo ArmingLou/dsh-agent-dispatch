@@ -1,6 +1,6 @@
 {
   "name": "@kiligzzz/dsh-agent-dispatch",
-  "version": "1.12.31",
+  "version": "1.12.32",
   "description": "User-defined agents with automatic routing for DeepSeek Harness: fixed-persona continuable subagents, per-agent model routes with failover, dispatch/followup/list/squad/import/upsert tools, and a routing prompt section. No built-in agents — create your own via the panel, import from skills, or upsert programmatically without restart. Dual-face dsh plugin (host + browser half), no DSH source changes.",
   "keywords": [
     "dsh",
@@ -59,7 +59,11 @@
       ]
     }
   },
+  "engines": {
+    "node": "^24.22.3 || >=26.13.1",
+    "dsh": "^0.2.3-alpha.2"
+  },
   "peerDependencies": {
-    "@deepseek-ai/cordis": ">=4.0.0 <5"
+    "@deepseek-ai/cordis": ">=4.2.0-alpha.1 <5"
   }
 }

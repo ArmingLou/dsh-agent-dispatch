@@ -1,3 +1,25 @@
+## 1.12.32（2026-11-24）
+
+> 一句话：**DSH 0.2.3-alpha.2 兼容** —— manifest 声明 `engines.dsh` / `engines.node`，cordis
+> peer 下限提到 4.2.0-alpha.1；无代码改动（新宿主上 `ctx.subagents.startActivation` 链、
+> `conversation.view` / `conversation.session.header.actions` 槽、`inputTriggers.registerSource`
+> 均未变，`dsh.client.inject` 里的 `@deepseek-ai/dsh-client-store` 仍是宿主静默跳过的空操作）。
+
+### 改动
+
+| 位置 | 改动 |
+| --- | --- |
+| `package.json` | 新增 `engines.dsh: ^0.2.3-alpha.2`、`engines.node: ^24.22.3 || >=26.13.1`；`peerDependencies["@deepseek-ai/cordis"]` 从 `>=4.0.0 <5` 提到 `>=4.2.0-alpha.1 <5`；版本 1.12.32 |
+
+### 验证（2026-11-24，DSH 0.2.3-alpha.2 / Node v26.13.1）
+
+- `npm test`：884 tests / 210 suites 全绿。
+- `npm run verify`：一致性链 OK。
+- `DSH_RUNTIME_ROOT=<dsh 安装目录> npm run check:host`：`宿主契约 OK on @deepseek-ai/dsh@0.2.3-alpha.2`。
+- 临时 profile（`.dsh-test-dispatch`）`dsh plugin add link:…` + 包名进 `dsh.profile.bundles` 后
+  `dsh web --port 3124 --no-open` 启动成功、无 plugin/patch 报错；`GET /agent-api` 200（宿主半挂载），
+  页面 boot manifest 含 `@kiligzzz/dsh-agent-dispatch/client.js` 且该模块 200（浏览器半挂载）。
+
 ## 1.12.31（2026-11-01）
 
 > 一句话：**授权面板的路径类原因标签补全** —— 不再把内部 id 直接印到面板上（`shape:path-outside`
