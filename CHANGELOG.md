@@ -1,3 +1,39 @@
+## 1.12.33（2026-11-29）
+
+> 一句话：**DSH 0.2.3-alpha.3 兼容 + 递归护栏静默缩水修复** —— 宿主删掉了
+> `tools.view(scope)`（旧 API，返回 `{ knownNames }`），`#safeDenyList()` 改读
+> `ctx.tools.getAll(undefined)`（`ToolDefinition[]`）；旧设计下 alpha.3 上该处静默退化为
+> 空名单，deny 里只剩本插件自有工具名，`subagent` / `workflow` / `ralph` 等宿主通用
+> 委派工具全部漏出。同时 `engines.dsh` / cordis peer 对齐 alpha.3 / 4.2.0-alpha.2。
+
+### 现场
+
+宿主 0.2.3-alpha.3 的 `ToolsService` 移除了 `view(scope)`。`#safeDenyList()` 的整段被
+`try/catch` 包着，旧名缺席时**不报错、不告警**，直接返回空集合 —— 于是
+`DENY_CANDIDATES ∩ known` 只剩 `OWN_TOOL_NAMES` 一层，递归护栏对宿主委派工具静默失效。
+
+### 改动
+
+| 位置 | 改动 |
+| --- | --- |
+| `package.json` | `version` 1.12.32 → **1.12.33**；`engines.dsh` → `^0.2.3-alpha.3`；peer `@deepseek-ai/cordis` → `>=4.2.0-alpha.2 <5` |
+| `lib/dispatch.js`（`#safeDenyList()`） | `view(scope).knownNames` 缺席时补 `ctx.tools.getAll(undefined)` 兜底，逐个取 `t.name`；`getAll` 抛错 / 两代 API 都没有时仍退化为空名单（执行期守卫兜底），语义不变：仍是「宿主已知名 ∩ DENY_CANDIDATES」，不会把未加载的插件工具名塞进 `restrict()` |
+| `test/tools-denylist-0-2-3.test.js`（新增） | 3 条回归用例，见下 |
+
+### 回归用例（新增 3 条）
+
+1. `tools.view 已删除、只剩 getAll 时，宿主工具名仍进 deny 名单（旧实现恒红：静默空集）`
+2. `老宿主仍有 view() 时优先用 view().knownNames（回退链不得反客为主）`
+3. `getAll 抛错 / 两个方法都没有时降级为自有名单，绝不抛（执行期守卫兜底）`
+
+### 验证（2026-11-29，DSH 0.2.3-alpha.3 / Node v26.13.1）
+
+- `npm test`：887 tests / 211 suites 全绿（1.12.32 时 884 / 210，净增 3 例 1 套）。
+- `npm run verify`：一致性链 OK，输出 `OK: @kiligzzz/dsh-agent-dispatch v1.12.33 一致性链（无内置 Agent）+ 11 工具 + / 命令`。
+- 变异验证（一次性）：删掉 `getAll` 兜底分支后，用例 1 转红且实际 deny 名单正好缩成
+  `["agent_dispatch",…,"agent_children"]`（无 `subagent` / `workflow`）；恢复后 sha256
+  与改前一致、3 例复绿。
+
 ## 1.12.32（2026-11-24）
 
 > 一句话：**DSH 0.2.3-alpha.2 兼容** —— manifest 声明 `engines.dsh` / `engines.node`，cordis
