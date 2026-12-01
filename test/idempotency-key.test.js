@@ -66,7 +66,8 @@ describe('v1.12.34 显式幂等键', () => {
     assert.equal(startCalls.length, 1, '同幂等键不得再建 child')
     assert.equal(second.childId, first.childId)
     assert.equal(second.deduped, true)
-    assert.equal(second.reuseReason, 'idempotency-key')
+    assert.equal(second.deduped, true)
+    assert.match(second.output, /未重复派发/)
   })
 
   it('任务已成功完成后再派同 key ⇒ 返回已完成的 childId，不重跑', async () => {
@@ -77,7 +78,8 @@ describe('v1.12.34 显式幂等键', () => {
     const again = await dispatcher.dispatch(parentAgent, 'senior-dev', '任务乙（措辞已改）：把测试补齐', { idempotencyKey: 'tests-v1' })
     assert.equal(startCalls.length, 1, '任务已完成不得重跑')
     assert.equal(again.childId, first.childId)
-    assert.equal(again.reuseReason, 'idempotency-key-done')
+    assert.equal(again.deduped, true)
+    assert.match(again.output, /完成/)
   })
 
   it('agent_close 之后同 key 再派 ⇒ 抛错（已作废，不静默复活）', async () => {

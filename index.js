@@ -699,6 +699,8 @@ export function apply(ctx, config = {}) {
       taskLabel: { type: 'string' },
       output: { oneOf: [{ type: 'string' }, { type: 'null' }] },
       ok: { type: 'boolean' },
+      // v1.12.34：幂等键命中时为 true（未重复派发，直接复用既有 child）
+      deduped: { type: 'boolean' },
     },
     required: ['agentId', 'agentName', 'childId', 'taskLabel'],
   }
@@ -768,7 +770,9 @@ export function apply(ctx, config = {}) {
       render: (_args, value) => [
         {
           type: 'text',
-          text: `已委派 ${value.agentName}（${value.agentId}）· 子代理 ${value.childId}\n任务: ${value.taskLabel}`,
+          text: value.deduped
+            ? `已去重（幂等键命中）· 复用子代理 ${value.childId}\n${value.output ?? ''}`
+            : `已委派 ${value.agentName}（${value.agentId}）· 子代理 ${value.childId}\n任务: ${value.taskLabel}`,
         },
       ],
     },
