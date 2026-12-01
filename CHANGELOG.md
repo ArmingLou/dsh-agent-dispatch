@@ -1,3 +1,54 @@
+## 1.12.34（2026-12-01）
+
+> 一句话：**显式幂等键 + 换档完成/作废自检** —— 修掉「同一任务被反复派发、多个同角色线程并行跑同一件事」。
+> 现场实证：一条任务两小时内被派发 37 次、产生 14 个 architect 线程；其中一个延迟实例把
+> `docs/schema.sql` 整个重写成回归版（并发默认值被改回、关键列被删）。
+
+### 现场与根因
+
+1. `dedupKey(agentId, task)` 对**任务全文**做 sha256 —— 父代理只要改写一句措辞（"上一轮中断了，请重跑"），
+   同任务就算成新任务，去重表里长出一批"不同任务"。
+2. `#canFailover()` 只查 `dedupKey` 的活跃兄弟 ⇒ 措辞一变，这道闸形同不存在；且它**不看**任务是否已被某一档做完。
+3. `DEFAULT_FAILOVER_MODE='notify-then-auto'` + `DEFAULT_NOTIFY_WAIT_MS=90000` ⇒ 失败档等 90 秒无响应就
+   自动派同级替补；替补继承同一任务文本，且是持久会话（冷恢复可续跑）。
+4. `closeChild()` 对 `running` 的 child 只摘"可复用"资格、**不打断执行**（有意设计），所以 `agent_close`
+   之后线程仍在跑 —— 观感就是"关闭了还在改文件"。
+
+### 改动
+
+| 位置 | 改动 |
+| --- | --- |
+| `package.json` | `version` 1.12.33 → **1.12.34** |
+| `lib/dispatch.js` | 新增导出 `taskKeyOf(agentId, task, idempotencyKey)`、`blockedByTaskState(entry, state)`；构造函数加 `idemIndex` / `doneKeys` / `supersededKeys`；新增私有 `#taskKeyOf` / `#rememberIdem` / `#rememberDone` / `#markKeySuperseded` / `#bindIdemKey` |
+| `lib/dispatch.js`（`dispatch()`） | 新增 `idempotencyKey` 选项；入口幂等短路：同 key 活跃 ⇒ 返回既有 childId，同 key 已完成 ⇒ 返回已完成 childId，同 key 已作废 ⇒ 抛错；三个派发分支（新建/复用池/新 spawn）成功后 `#bindIdemKey` |
+| `lib/dispatch.js`（`#canFailover()`） | 开头改用 `blockedByTaskState()`：完成态或作废态一律返回 false（不再自动派替补） |
+| `lib/dispatch.js`（`onChildEnd()`） | `ok` 判定成立时 `#rememberDone()` 登记完成态 |
+| `lib/dispatch.js`（`closeChild()`） | 每个目标 child 先 `#markKeySuperseded()`（父级显式放弃 ⇒ 换档链与后续同 key 派发都不再复活它） |
+| `index.js` | `agent_dispatch` 工具新增 `idempotencyKey` 入参并透传给 `dispatch()` |
+| `test/idempotency-key.test.js`（新增） | 8 条回归用例 |
+
+### 回归用例（新增 8 条）
+
+1. 同 key 活跃期间再派 ⇒ 短路返回既有 childId，`startActivation` 计数不增长
+2. 任务已成功后再派同 key ⇒ 返回已完成 childId（`reuseReason: 'idempotency-key-done'`）
+3. `agent_close` 之后同 key 再派 ⇒ 抛错（已作废，不静默复活）
+4. 不同 key ⇒ 正常各自派发（不得误伤独立任务）
+5. 不传幂等键 ⇒ 行为不变，且不写幂等索引
+6. 同 key 已完成 ⇒ `blockedByTaskState` 为 true（阻塞换档）
+7. 无幂等键但任务哈希已完成 ⇒ 同样阻塞
+8. 已被 close 作废 ⇒ 阻塞
+
+### 验证
+
+`node --test test/*.test.js` → **895 pass / 0 fail**（改动前 887，新增 8 条全绿）。
+
+### 已知边界（未改，如实记录）
+
+- `closeChild()` 对 `running` 的 child 仍**不打断执行**（有意设计：怕打断正在写文件的代理）。要真正停止请先
+  `interrupt_agent` 再 `agent_close`；本次只在返回里保留 `closing: 'running'` 标签。
+- `failoverMode` 默认仍是 `notify-then-auto`。要彻底关掉"失败即自动派替补"，把插件配置改为
+  `failoverMode: notify`（或环境变量 `DSH_AGENT_DISPATCH_FAILOVER_MODE=notify`）。
+
 ## 1.12.33（2026-11-29）
 
 > 一句话：**DSH 0.2.3-alpha.3 兼容 + 递归护栏静默缩水修复** —— 宿主删掉了

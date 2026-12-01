@@ -755,6 +755,11 @@ export function apply(ctx, config = {}) {
           description:
             'Kept for interface stability; dispatch is always async (startContinuable returns a durable child id immediately).',
         },
+        idempotencyKey: {
+          type: 'string',
+          description:
+            "v1.12.34: stable idempotency key for this logical task (e.g. 'fix-schema-v3'). Dispatch is short-circuited when a child with the same key is already ACTIVE (returns the existing childId without spawning) or DONE (returns the child that finished the work); a key that was closed by agent_close is marked SUPERSEDED, and re-dispatching it throws — pass a new key if the task genuinely needs to run again. Unlike the automatic text-hash dedupe, this key survives wording changes, so always pass one for long or retried tasks. Omit to keep the legacy task-text-hash behaviour.",
+        },
       },
       required: ['agentId', 'task'],
     },
@@ -772,7 +777,7 @@ export function apply(ctx, config = {}) {
       await ready
       const parent = exec.agent
       if (!parent) throw new Error('agent_dispatch 需要调用方 agent（exec.agent 为空）')
-      return dispatcher.dispatch(parent, args.agentId, args.task, { reuse: args.reuse, childId: args.childId })
+      return dispatcher.dispatch(parent, args.agentId, args.task, { reuse: args.reuse, childId: args.childId, idempotencyKey: args.idempotencyKey ?? null })
     },
   }))
 
