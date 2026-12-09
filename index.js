@@ -631,6 +631,25 @@ export function apply(ctx, config = {}) {
           const emptyShape = unsafeCommandShape(ctxInfo.commandText)
           if (emptyShape) markAsk(`shape:${emptyShape}`, { shapeRule: emptyShape })
         }
+        // v1.12.35（用户裁定「空 paths = 任意路径」）：落盘工具档对**无路径请求**的补判。
+        // projectToolRulesCover 只看 cwd + 工具键（规则 `paths: []` 表达「不限定路径」），
+        // 原先只被下方落盘判定消费，而它在 no-paths 早退之后 ⇒ pwd 这类无路径命令
+        // 永远读不到该档，一律弹「未能解析出任何路径」。这里在早退**之前**补判一次：
+        // 仅 paths 为空时进入（有路径请求仍走下方原判定路径，日志口径不变）；
+        // 未命中则维持 markAsk('no-paths') + return next() 现行为。
+        if (ctxInfo.paths.length === 0 && !disallowToolGrant && ctxInfo.toolName && ctxInfo.cwd &&
+            hostApproval.projectToolRulesCover(ctxInfo.cwd, ctxInfo.toolName)) {
+          logApproval(
+            `宿主审批自动放行（落盘工具档命中）: ` +
+            `tool=${ctxInfo.toolName} scope=project-tool session=${sessionId} ` +
+            `root=${rootSessionId} pathCount=0`,
+            {
+              action: 'auto-grant', scope: 'project-tool', tool: ctxInfo.toolName,
+              rootSessionId, sessionId, pathCount: 0,
+            },
+          )
+          return Promise.resolve('allowed-once')
+        }
         if (ctxInfo.paths.length === 0) markAsk('no-paths', { pathCount: 0 })
         if (ctxInfo.paths.length === 0) return next()
         // 两个开关**各管一档，判据同源但不再焊死**（v1.12.7 的关键解耦）：
