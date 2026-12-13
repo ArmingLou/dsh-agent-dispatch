@@ -256,19 +256,31 @@ async function main() {
       const hasOld = typeof proto[method] === 'function'
       if (hasNew) ok(`ctx.subagents.${alias}() present（插件按软兼容优先调它；旧名 ${method} ${hasOld ? '仍在' : '已删除'}）`)
       else if (hasOld) warn(`ctx.subagents.${alias}() missing，只有旧名 ${method}()（插件会回退到旧名）`)
-      else bad(`ctx.subagents.${alias}() 与 ${method}() 都不存在（插件软兼容链两端全断）`)
+      else if (method === 'drainChildren' || method === 'drainContinuableChildren') {
+        // 0.2.2-rc.2：drainChildren 被 drainDescendants(parents) 取代，且语义变成
+        // 「关闭 root 的 admission + 停整棵树」，不能用于逐个回收空闲子代理。
+        // 同一版宿主改为「结算即回收」（watchLocalSettlement → close → handle.dispose），
+        // 空闲且无排队输入的子代理由宿主自己回收，插件侧不再需要 drain。
+        ok(`ctx.subagents.${alias}() / ${method}() 均不存在——0.2.2+ 宿主改为结算即回收，插件已按此降级`)
+      } else bad(`ctx.subagents.${alias}() 与 ${method}() 都不存在（插件软兼容链两端全断）`)
       continue
     }
     if (typeof proto[method] === 'function') ok(`ctx.subagents.${method}() present`)
-    else bad(`ctx.subagents.${method}() missing（插件在用，宿主已移除/改名）`)
+    else if (method === 'drainChildren' && typeof proto.drainDescendants === 'function') {
+      // 0.2.2-rc.2：drainChildren → drainDescendants(parents)，且语义变成「关闭 root 的
+      // admission + 停整棵树」（父级 teardown 用），不能拿来逐个回收空闲子代理。
+      // 同版宿主改为「结算即回收」，插件侧不再需要 drain ⇒ 这是预期的缺席。
+      ok('ctx.subagents.drainChildren() 已被 drainDescendants(parents) 取代；0.2.2+ 结算即回收，插件已降级')
+    } else bad(`ctx.subagents.${method}() missing（插件在用，宿主已移除/改名）`)
   }
 
   // 参数个数：改名不改参的假设必须被验证；形状变了下面这条会红。
-  const arity = (name, expected) => {
+  const arity = (name, expected, { optional = false } = {}) => {
     const fn = proto[name]
     if (typeof fn !== 'function') {
       // 别静默 return：宿主下次再改名时，若 used 抽不到它（或它在 ALIASES 之外），
       // 静默跳过会让脚本照旧打印「宿主契约 OK」——正是 v1.12.17 那次的放大器。
+      if (optional) return // 调用方已在自己的检查项里说明缺席原因
       bad(`ctx.subagents.${name} 不存在（宿主已移除/改名；参数个数断言无法执行）`)
       return
     }
@@ -276,7 +288,7 @@ async function main() {
     else bad(`ctx.subagents.${name}.length === ${fn.length}，期望 ${expected}（改名不改参的假设不成立，调用点要跟着改）`)
   }
   arity('startActivation', 1)
-  arity('drainChildren', 2) // (parent, childIds)
+  arity('drainChildren', 2, { optional: true }) // 0.2.2+ 已移除，由上面的「结算即回收」检查项覆盖
   arity('sendMessage', 4) // (sender, targetId, content, options)
 
   // ── 5. SubagentActivationSpec / SubagentStartRequest 形状 ───────────────────
@@ -284,14 +296,19 @@ async function main() {
   if (typesDts === null) {
     warn('读不到 dsh-subagent/lib/types/types.d.ts，跳过 spec 形状断言')
   } else {
-    const specBlock = /export interface SubagentActivationSpec \{([\s\S]*?)\n\}/.exec(typesDts)?.[1]
+    const specBlock = /export interface SubagentActivationSpec(?: extends [^{]+)? \{([\s\S]*?)\n\}/.exec(typesDts)?.[1]
     if (!specBlock) {
       bad('d.ts 里已没有 SubagentActivationSpec 接口（宿主 spec 换代）')
     } else {
       if (/^\s*readonly delivery:/m.test(specBlock)) ok("SubagentActivationSpec 含必填字段 delivery（插件传 'parent'）")
       else bad("SubagentActivationSpec 的 delivery 字段消失了（插件传的 delivery: 'parent' 会失效）")
-      if (/^\s*readonly request:/m.test(specBlock)) ok('SubagentActivationSpec 仍含 request 字段')
-      else bad('SubagentActivationSpec 不再含 request 字段（插件构造的 spec 形状已过期）')
+      // 0.2.1-rc.4～0.2.2-rc.1 是嵌套 request；0.2.2-rc.2 起扁平化（prompt/parent 直接
+      // 挂在 spec 上）。插件必须两种形状都兼容——源码里同时给平铺字段和嵌套 request。
+      const shaped = /^\s*readonly request:/m.test(specBlock) ? 'nested' : 'flat'
+      ok(`SubagentActivationSpec 形状：${shaped}（插件同时给两种形状）`)
+      const dispatchSrc = readFileSync(join(root, 'lib', 'dispatch.js'), 'utf8')
+      if (/\.\.\.spec\.request/.test(dispatchSrc)) ok('lib/dispatch.js 同时展开 request 内字段（兼容扁平化宿主）')
+      else bad('lib/dispatch.js 只传嵌套 request（0.2.2-rc.2+ 读不到 parent/prompt ⇒ 派发必失败）')
     }
     // 旧宿主把 persona/toolFilter 放在 start request 上；新宿主已移除——仅提示，不算失败。
     const startReq = /export interface SubagentStartRequest \{([\s\S]*?)\n\}/.exec(typesDts)?.[1]

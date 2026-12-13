@@ -631,6 +631,25 @@ export function apply(ctx, config = {}) {
           const emptyShape = unsafeCommandShape(ctxInfo.commandText)
           if (emptyShape) markAsk(`shape:${emptyShape}`, { shapeRule: emptyShape })
         }
+        // v1.12.35（用户裁定「空 paths = 任意路径」）：落盘工具档对**无路径请求**的补判。
+        // projectToolRulesCover 只看 cwd + 工具键（规则 `paths: []` 表达「不限定路径」），
+        // 原先只被下方落盘判定消费，而它在 no-paths 早退之后 ⇒ pwd 这类无路径命令
+        // 永远读不到该档，一律弹「未能解析出任何路径」。这里在早退**之前**补判一次：
+        // 仅 paths 为空时进入（有路径请求仍走下方原判定路径，日志口径不变）；
+        // 未命中则维持 markAsk('no-paths') + return next() 现行为。
+        if (ctxInfo.paths.length === 0 && !disallowToolGrant && ctxInfo.toolName && ctxInfo.cwd &&
+            hostApproval.projectToolRulesCover(ctxInfo.cwd, ctxInfo.toolName)) {
+          logApproval(
+            `宿主审批自动放行（落盘工具档命中）: ` +
+            `tool=${ctxInfo.toolName} scope=project-tool session=${sessionId} ` +
+            `root=${rootSessionId} pathCount=0`,
+            {
+              action: 'auto-grant', scope: 'project-tool', tool: ctxInfo.toolName,
+              rootSessionId, sessionId, pathCount: 0,
+            },
+          )
+          return Promise.resolve('allowed-once')
+        }
         if (ctxInfo.paths.length === 0) markAsk('no-paths', { pathCount: 0 })
         if (ctxInfo.paths.length === 0) return next()
         // 两个开关**各管一档，判据同源但不再焊死**（v1.12.7 的关键解耦）：
@@ -699,6 +718,8 @@ export function apply(ctx, config = {}) {
       taskLabel: { type: 'string' },
       output: { oneOf: [{ type: 'string' }, { type: 'null' }] },
       ok: { type: 'boolean' },
+      // v1.12.34：幂等键命中时为 true（未重复派发，直接复用既有 child）
+      deduped: { type: 'boolean' },
     },
     required: ['agentId', 'agentName', 'childId', 'taskLabel'],
   }
@@ -755,6 +776,11 @@ export function apply(ctx, config = {}) {
           description:
             'Kept for interface stability; dispatch is always async (startContinuable returns a durable child id immediately).',
         },
+        idempotencyKey: {
+          type: 'string',
+          description:
+            "v1.12.34: stable idempotency key for this logical task (e.g. 'fix-schema-v3'). Dispatch is short-circuited when a child with the same key is already ACTIVE (returns the existing childId without spawning) or DONE (returns the child that finished the work); a key that was closed by agent_close is marked SUPERSEDED, and re-dispatching it throws — pass a new key if the task genuinely needs to run again. Unlike the automatic text-hash dedupe, this key survives wording changes, so always pass one for long or retried tasks. Omit to keep the legacy task-text-hash behaviour.",
+        },
       },
       required: ['agentId', 'task'],
     },
@@ -763,7 +789,9 @@ export function apply(ctx, config = {}) {
       render: (_args, value) => [
         {
           type: 'text',
-          text: `已委派 ${value.agentName}（${value.agentId}）· 子代理 ${value.childId}\n任务: ${value.taskLabel}`,
+          text: value.deduped
+            ? `已去重（幂等键命中）· 复用子代理 ${value.childId}\n${value.output ?? ''}`
+            : `已委派 ${value.agentName}（${value.agentId}）· 子代理 ${value.childId}\n任务: ${value.taskLabel}`,
         },
       ],
     },
@@ -772,7 +800,7 @@ export function apply(ctx, config = {}) {
       await ready
       const parent = exec.agent
       if (!parent) throw new Error('agent_dispatch 需要调用方 agent（exec.agent 为空）')
-      return dispatcher.dispatch(parent, args.agentId, args.task, { reuse: args.reuse, childId: args.childId })
+      return dispatcher.dispatch(parent, args.agentId, args.task, { reuse: args.reuse, childId: args.childId, idempotencyKey: args.idempotencyKey ?? null })
     },
   }))
 
@@ -1782,10 +1810,34 @@ export function apply(ctx, config = {}) {
     console.error('[dsh-agent-dispatch] provider-catalog-updated 订阅失败（旧版 product-subagents?）:', err.message)
   }
 
-  /** 已注册的 subagent provider 名（宿主 ctx.subagents.list()）；老宿主无此方法时空数组 */
+  // v1.12.32：0.2.2-rc.2 移除了 ctx.subagents.list()（provider 枚举不再是公开方法）。
+  // 改为「事件维护的集合 + 运行时 registry 兜底」：
+  //   · 'subagent/provider-added' / 'subagent/provider-removed' 是 0.2.x 的公开事件面，
+  //     插件注册/卸载 provider 时都会触发（spawn / fork / acp / 产品代理…）；
+  //   · 事件只在插件加载后触发，所以再读一次运行时的 providers Map（实例字段，非
+  //     #private；只读 keys，读不到/形状不符就跳过）补上启动前已注册的 provider。
+  // 都拿不到时返回空数组——客户端会退回 product-subagents 的缓存目录，不会崩。
+  const subagentProviderNames = new Set()
+  try {
+    ctx.on('subagent/provider-added', (provider) => {
+      const name = provider && provider.name
+      if (typeof name === 'string' && name !== '') subagentProviderNames.add(name)
+    })
+    ctx.on('subagent/provider-removed', (name) => {
+      if (typeof name === 'string') subagentProviderNames.delete(name)
+    })
+  } catch { /* 旧宿主没有这两个事件：下面 list() 兜底 */ }
+
+  /** 已注册的 subagent provider 名；宿主拿不到枚举时返回空数组 */
   const readSubagentProviders = () => {
     try {
-      return strArr(ctx.subagents?.list?.())
+      const svc = ctx.subagents
+      if (typeof svc?.list === 'function') return strArr(svc.list()) // ≤0.2.2-rc.1
+      const providers = svc?.providers
+      if (providers instanceof Map) {
+        for (const name of providers.keys()) subagentProviderNames.add(name)
+      }
+      return [...subagentProviderNames]
     } catch {
       return []
     }
