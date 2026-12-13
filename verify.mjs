@@ -334,7 +334,7 @@ if (host.includes('registerContinuableSetup(')) throw new Error('v1.5.0: registe
 if (!host.includes("ctx.on('session/disposed'")) throw new Error('v1.5.0: host 应订阅 session/disposed 清理复用池')
 // v1.5.1：agent_dispatch 工具应暴露 reuse 参数并透传给 dispatcher
 if (!host.includes("enum: ['auto', 'reuse', 'fresh']")) throw new Error('v1.5.1: agent_dispatch 参数 schema 应含 reuse 枚举 auto/reuse/fresh')
-if (!host.includes('{ reuse: args.reuse, childId: args.childId }')) throw new Error('v1.5.1/v1.5.3: agent_dispatch 应透传 reuse 与 childId 给 dispatch')
+if (!host.includes('{ reuse: args.reuse, childId: args.childId, idempotencyKey: args.idempotencyKey ?? null }')) throw new Error('v1.5.1/v1.5.3: agent_dispatch 应透传 reuse 与 childId 给 dispatch')
 // v1.5.2：agent_close 显式关闭线程工具 + 淘汰即回收
 if (!host.includes("name: 'agent_close'")) throw new Error('v1.5.2: host 应注册 agent_close 工具')
 if (!host.includes("dispatcher.closeChild(parent, { childId: args.childId, agentId: args.agentId })")) throw new Error('v1.5.2: agent_close 应透传 childId/agentId 给 closeChild')
@@ -347,7 +347,7 @@ if (!dispatchSrc.includes("if (!dedicatedChild && childId) {")) throw new Error(
 if (!dispatchSrc.includes("reuseReason: 'explicit-child'")) throw new Error('v1.5.3: 定向续聊决策日志应记 explicit-child')
 if (!dispatchSrc.includes('async listChildren(parentAgent, { agentId }')) throw new Error('v1.5.3: dispatcher 缺 listChildren 线程列表方法（agent_children 数据源）')
 if (!host.includes("name: 'agent_children'")) throw new Error('v1.5.3: host 应注册 agent_children 工具')
-if (!host.includes('{ reuse: args.reuse, childId: args.childId }')) throw new Error('v1.5.3: agent_dispatch 应透传 childId 给 dispatch')
+if (!host.includes('{ reuse: args.reuse, childId: args.childId, idempotencyKey: args.idempotencyKey ?? null }')) throw new Error('v1.5.3: agent_dispatch 应透传 childId 给 dispatch')
 if (!host.includes("'agent_dispatch', 'agent_followup', 'agent_list', 'agent_squad', 'agent_squad_continue',\n    'agent_squad_upsert', 'agent_upsert', 'agent_import_skill', 'agent_close', 'agent_children',")) throw new Error('v1.5.3: noDelegateTools 应含 agent_children（子代理不可管理线程树）')
 // v1.5.4：fresh 策略已完成线程历史记录（agent_children 缺陷修复）
 if (!dispatchSrc.includes('this.completedFresh = new Map()')) throw new Error('v1.5.4: dispatcher 缺 completedFresh 历史记录 Map')

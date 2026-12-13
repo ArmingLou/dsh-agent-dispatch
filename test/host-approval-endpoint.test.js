@@ -1581,3 +1581,91 @@ describe('v1.12.30 落盘规则 tools 支持尾部 `*` 前缀匹配', () => {
     } finally { await b.close() }
   })
 })
+
+// ─────────────────────────────────────────────────────────────────
+describe('v1.12.35 空 paths = 任意路径：落盘工具档必须放行**无路径请求**（pwd）', () => {
+  // 动机（实测）：宿主工具 execute 跑 `pwd`（无路径实参）时，旧链路在
+  // 「paths 为空 ⇒ markAsk(no-paths) ⇒ 早退」处直接转交互，永远读不到用户在
+  // 共用落盘 allowlist 里铺的 `paths: []` + `tools: ["main:execute (pwd)"]` 规则。
+  // 用户裁定语义：**paths 为空数组 = 不限定路径** —— 该规则 tools 列出的工具，
+  // 对该 cwd 下任意请求（含无路径请求）都应自动放行。
+  const allowlistFile = (home) => path.join(home, 'data', 'dsh-plugin-product-subagents', 'allowlist.json')
+
+  const seedToolRule = (home, tools, { cwd = '/home/test', product = 'main', paths = [] } = {}) => {
+    mkdirSync(path.dirname(allowlistFile(home)), { recursive: true })
+    const rule = { cwd, paths, tools, grantedAt: new Date().toISOString(), note: 'v1.12.35 fixture' }
+    if (product) rule.product = product
+    writeFileSync(allowlistFile(home), JSON.stringify({ version: 3, rules: [rule] }, null, 2), 'utf8')
+  }
+
+  /** 无路径执行夹具：`pwd` 解析不出任何路径（paths=[]），命令文本真实自洽 */
+  const pwdCall = (callId) => [{ callId, name: 'execute', arguments: { command: 'pwd' } }]
+  /** 有路径执行夹具：路径在工作区之外，避免工作区默认档抢先放行 */
+  const catCall = (callId) => [{ callId, name: 'execute', arguments: { command: 'cat /tmp/dad-prefix/a.txt' } }]
+
+  it('空 paths 规则命中无路径请求：`main:execute (pwd)` + pwd ⇒ allowed-once（不再弹「未能解析出任何路径」）', async () => {
+    const b = await boot()
+    try {
+      seedToolRule(b.home, ['main:execute (pwd)'])
+      const s = mkSession({ id: 'c1', parentSession: 'R', toolCalls: pwdCall('c1') })
+      const out = await approve(b, s, { callId: 'c1', toolName: 'execute (pwd)' })
+      assert.equal(out.res, 'allowed-once', '无路径请求没吃到 paths:[] 的落盘工具规则')
+      assert.equal(out.nextCalled, false)
+      // 决策日志：auto-grant 且 scope=project-tool（与 decide() 命中时的日志口径一致）
+      const rows = grantRows(b.home, 'auto-grant').filter((r) => r.scope === 'project-tool')
+      assert.equal(rows.length, 1, '落盘工具档放行应恰好记一条 project-tool 的 auto-grant')
+    } finally { await b.close() }
+  })
+
+  it('前缀键同样覆盖无路径请求：`main:execute*` + pwd ⇒ allowed-once', async () => {
+    const b = await boot()
+    try {
+      seedToolRule(b.home, ['main:execute*'])
+      const s = mkSession({ id: 'c1', parentSession: 'R', toolCalls: pwdCall('c1') })
+      const out = await approve(b, s, { callId: 'c1', toolName: 'execute (pwd)' })
+      assert.equal(out.res, 'allowed-once', '前缀键规则对无路径请求失效')
+      assert.equal(out.nextCalled, false)
+    } finally { await b.close() }
+  })
+
+  it('空 paths 未命中仍 ask：规则只授权 `execute (ls)`，pwd 请求必须转交互（新分支不得放宽成通配）', async () => {
+    const b = await boot()
+    try {
+      seedToolRule(b.home, ['main:execute (ls)'])
+      const s = mkSession({ id: 'c1', parentSession: 'R', toolCalls: pwdCall('c1') })
+      const out = await approve(b, s, { callId: 'c1', toolName: 'execute (pwd)' })
+      assert.equal(out.nextCalled, true, '工具键不匹配的规则把 pwd 也放行了（匹配被放宽成通配）')
+      assert.equal(out.res, 'NEXT')
+      assert.equal(grantRows(b.home, 'auto-grant').filter((r) => r.scope === 'project-tool').length, 0,
+        '未命中时不应记录 project-tool 的 auto-grant')
+    } finally { await b.close() }
+  })
+
+  it('cwd 不匹配不放行：规则铺在 /home/test，会话 cwd 为 /home/other ⇒ 转交互', async () => {
+    const b = await boot()
+    try {
+      seedToolRule(b.home, ['main:execute (pwd)'])
+      const s = mkSession({ id: 'c1', parentSession: 'R', cwd: '/home/other', toolCalls: pwdCall('c1') })
+      const out = await approve(b, s, { callId: 'c1', toolName: 'execute (pwd)' })
+      assert.equal(out.nextCalled, true, '别的 cwd 下的会话也吃到了本 cwd 的规则（cwd 隔离被破）')
+      assert.equal(out.res, 'NEXT')
+    } finally { await b.close() }
+  })
+
+  it('有路径请求不回归：`main:execute (pwd)` 规则不覆盖 `execute (cat)`（新分支只看键，decide() 路径零改动）', async () => {
+    const b = await boot()
+    try {
+      seedToolRule(b.home, ['main:execute (pwd)'])
+      // 有路径请求 + 工具键不匹配 ⇒ 仍走原 decide() 链路转交互
+      const cat = mkSession({ id: 'c1', parentSession: 'R', toolCalls: catCall('c1') })
+      const miss = await approve(b, cat, { callId: 'c1', toolName: 'execute (cat)' })
+      assert.equal(miss.nextCalled, true, 'pwd 规则把有路径的 cat 请求也放行了')
+      assert.equal(miss.res, 'NEXT')
+      // 有路径请求 + 键匹配 ⇒ 走 decide() 的落盘工具档（既有行为，v1.12.30 已守卫，此处为交叉确认）
+      seedToolRule(b.home, ['main:execute (cat)'])
+      const hit = await approve(b, cat, { callId: 'c1', toolName: 'execute (cat)' })
+      assert.equal(hit.res, 'allowed-once', 'decide() 路径上的落盘工具档判定被本轮改动破坏')
+      assert.equal(hit.nextCalled, false)
+    } finally { await b.close() }
+  })
+})

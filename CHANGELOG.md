@@ -1,3 +1,112 @@
+## 1.12.34（2026-12-01）
+
+> 一句话：**显式幂等键 + 换档完成/作废自检** —— 修掉「同一任务被反复派发、多个同角色线程并行跑同一件事」。
+> 现场实证：一条任务两小时内被派发 37 次、产生 14 个 architect 线程；其中一个延迟实例把
+> `docs/schema.sql` 整个重写成回归版（并发默认值被改回、关键列被删）。
+
+### 现场与根因
+
+1. `dedupKey(agentId, task)` 对**任务全文**做 sha256 —— 父代理只要改写一句措辞（"上一轮中断了，请重跑"），
+   同任务就算成新任务，去重表里长出一批"不同任务"。
+2. `#canFailover()` 只查 `dedupKey` 的活跃兄弟 ⇒ 措辞一变，这道闸形同不存在；且它**不看**任务是否已被某一档做完。
+3. `DEFAULT_FAILOVER_MODE='notify-then-auto'` + `DEFAULT_NOTIFY_WAIT_MS=90000` ⇒ 失败档等 90 秒无响应就
+   自动派同级替补；替补继承同一任务文本，且是持久会话（冷恢复可续跑）。
+4. `closeChild()` 对 `running` 的 child 只摘"可复用"资格、**不打断执行**（有意设计），所以 `agent_close`
+   之后线程仍在跑 —— 观感就是"关闭了还在改文件"。
+
+### 改动
+
+| 位置 | 改动 |
+| --- | --- |
+| `package.json` | `version` 1.12.33 → **1.12.34** |
+| `lib/dispatch.js` | 新增导出 `taskKeyOf(agentId, task, idempotencyKey)`、`blockedByTaskState(entry, state)`；构造函数加 `idemIndex` / `doneKeys` / `supersededKeys`；新增私有 `#taskKeyOf` / `#rememberIdem` / `#rememberDone` / `#markKeySuperseded` / `#bindIdemKey` |
+| `lib/dispatch.js`（`dispatch()`） | 新增 `idempotencyKey` 选项；入口幂等短路：同 key 活跃 ⇒ 返回既有 childId，同 key 已完成 ⇒ 返回已完成 childId，同 key 已作废 ⇒ 抛错；三个派发分支（新建/复用池/新 spawn）成功后 `#bindIdemKey` |
+| `lib/dispatch.js`（`#canFailover()`） | 开头改用 `blockedByTaskState()`：完成态或作废态一律返回 false（不再自动派替补） |
+| `lib/dispatch.js`（`onChildEnd()`） | `ok` 判定成立时 `#rememberDone()` 登记完成态 |
+| `lib/dispatch.js`（`closeChild()`） | 每个目标 child 先 `#markKeySuperseded()`（父级显式放弃 ⇒ 换档链与后续同 key 派发都不再复活它） |
+| `index.js` | `agent_dispatch` 工具新增 `idempotencyKey` 入参并透传给 `dispatch()` |
+| `test/idempotency-key.test.js`（新增） | 8 条回归用例 |
+
+### 回归用例（新增 8 条）
+
+1. 同 key 活跃期间再派 ⇒ 短路返回既有 childId，`startActivation` 计数不增长
+2. 任务已成功后再派同 key ⇒ 返回已完成 childId（`reuseReason: 'idempotency-key-done'`）
+3. `agent_close` 之后同 key 再派 ⇒ 抛错（已作废，不静默复活）
+4. 不同 key ⇒ 正常各自派发（不得误伤独立任务）
+5. 不传幂等键 ⇒ 行为不变，且不写幂等索引
+6. 同 key 已完成 ⇒ `blockedByTaskState` 为 true（阻塞换档）
+7. 无幂等键但任务哈希已完成 ⇒ 同样阻塞
+8. 已被 close 作废 ⇒ 阻塞
+
+### 验证
+
+`node --test test/*.test.js` → **895 pass / 0 fail**（改动前 887，新增 8 条全绿）。
+
+### 已知边界（未改，如实记录）
+
+- `closeChild()` 对 `running` 的 child 仍**不打断执行**（有意设计：怕打断正在写文件的代理）。要真正停止请先
+  `interrupt_agent` 再 `agent_close`；本次只在返回里保留 `closing: 'running'` 标签。
+- `failoverMode` 默认仍是 `notify-then-auto`。要彻底关掉"失败即自动派替补"，把插件配置改为
+  `failoverMode: notify`（或环境变量 `DSH_AGENT_DISPATCH_FAILOVER_MODE=notify`）。
+
+## 1.12.33（2026-11-29）
+
+> 一句话：**DSH 0.2.3-alpha.3 兼容 + 递归护栏静默缩水修复** —— 宿主删掉了
+> `tools.view(scope)`（旧 API，返回 `{ knownNames }`），`#safeDenyList()` 改读
+> `ctx.tools.getAll(undefined)`（`ToolDefinition[]`）；旧设计下 alpha.3 上该处静默退化为
+> 空名单，deny 里只剩本插件自有工具名，`subagent` / `workflow` / `ralph` 等宿主通用
+> 委派工具全部漏出。同时 `engines.dsh` / cordis peer 对齐 alpha.3 / 4.2.0-alpha.2。
+
+### 现场
+
+宿主 0.2.3-alpha.3 的 `ToolsService` 移除了 `view(scope)`。`#safeDenyList()` 的整段被
+`try/catch` 包着，旧名缺席时**不报错、不告警**，直接返回空集合 —— 于是
+`DENY_CANDIDATES ∩ known` 只剩 `OWN_TOOL_NAMES` 一层，递归护栏对宿主委派工具静默失效。
+
+### 改动
+
+| 位置 | 改动 |
+| --- | --- |
+| `package.json` | `version` 1.12.32 → **1.12.33**；`engines.dsh` → `^0.2.3-alpha.3`；peer `@deepseek-ai/cordis` → `>=4.2.0-alpha.2 <5` |
+| `lib/dispatch.js`（`#safeDenyList()`） | `view(scope).knownNames` 缺席时补 `ctx.tools.getAll(undefined)` 兜底，逐个取 `t.name`；`getAll` 抛错 / 两代 API 都没有时仍退化为空名单（执行期守卫兜底），语义不变：仍是「宿主已知名 ∩ DENY_CANDIDATES」，不会把未加载的插件工具名塞进 `restrict()` |
+| `test/tools-denylist-0-2-3.test.js`（新增） | 3 条回归用例，见下 |
+
+### 回归用例（新增 3 条）
+
+1. `tools.view 已删除、只剩 getAll 时，宿主工具名仍进 deny 名单（旧实现恒红：静默空集）`
+2. `老宿主仍有 view() 时优先用 view().knownNames（回退链不得反客为主）`
+3. `getAll 抛错 / 两个方法都没有时降级为自有名单，绝不抛（执行期守卫兜底）`
+
+### 验证（2026-11-29，DSH 0.2.3-alpha.3 / Node v26.13.1）
+
+- `npm test`：887 tests / 211 suites 全绿（1.12.32 时 884 / 210，净增 3 例 1 套）。
+- `npm run verify`：一致性链 OK，输出 `OK: @kiligzzz/dsh-agent-dispatch v1.12.33 一致性链（无内置 Agent）+ 11 工具 + / 命令`。
+- 变异验证（一次性）：删掉 `getAll` 兜底分支后，用例 1 转红且实际 deny 名单正好缩成
+  `["agent_dispatch",…,"agent_children"]`（无 `subagent` / `workflow`）；恢复后 sha256
+  与改前一致、3 例复绿。
+
+## 1.12.32（2026-11-24）
+
+> 一句话：**DSH 0.2.3-alpha.2 兼容** —— manifest 声明 `engines.dsh` / `engines.node`，cordis
+> peer 下限提到 4.2.0-alpha.1；无代码改动（新宿主上 `ctx.subagents.startActivation` 链、
+> `conversation.view` / `conversation.session.header.actions` 槽、`inputTriggers.registerSource`
+> 均未变，`dsh.client.inject` 里的 `@deepseek-ai/dsh-client-store` 仍是宿主静默跳过的空操作）。
+
+### 改动
+
+| 位置 | 改动 |
+| --- | --- |
+| `package.json` | 新增 `engines.dsh: ^0.2.3-alpha.2`、`engines.node: ^24.22.3 || >=26.13.1`；`peerDependencies["@deepseek-ai/cordis"]` 从 `>=4.0.0 <5` 提到 `>=4.2.0-alpha.1 <5`；版本 1.12.32 |
+
+### 验证（2026-11-24，DSH 0.2.3-alpha.2 / Node v26.13.1）
+
+- `npm test`：884 tests / 210 suites 全绿。
+- `npm run verify`：一致性链 OK。
+- `DSH_RUNTIME_ROOT=<dsh 安装目录> npm run check:host`：`宿主契约 OK on @deepseek-ai/dsh@0.2.3-alpha.2`。
+- 临时 profile（`.dsh-test-dispatch`）`dsh plugin add link:…` + 包名进 `dsh.profile.bundles` 后
+  `dsh web --port 3124 --no-open` 启动成功、无 plugin/patch 报错；`GET /agent-api` 200（宿主半挂载），
+  页面 boot manifest 含 `@kiligzzz/dsh-agent-dispatch/client.js` 且该模块 200（浏览器半挂载）。
+
 ## 1.12.31（2026-11-01）
 
 > 一句话：**授权面板的路径类原因标签补全** —— 不再把内部 id 直接印到面板上（`shape:path-outside`
