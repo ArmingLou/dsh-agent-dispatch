@@ -49,6 +49,47 @@ export const JSON_SAFE_MARK = Symbol.for('dsh-agent-dispatch/jsonSafe-tool')
 
 export const inject = ['tools', 'subagents', 'systemPrompt', 'agents']
 
+// v1.12.35：工具出参 schema 提为具名导出——测试可直接按真实 schema 校验出参，
+// 避免"测试里手抄一份字段列表"与实现漂移（终审 B1 的根因就是 schema 与返回值不一致）。
+/** agent_failover 成功结果（取消形态一律 throw，绝不作为返回值） */
+export const AGENT_FAILOVER_OUTPUT_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    childId: { type: 'string', description: 'The new replacement subagent id (a direct child of this session).' },
+    agentId: { type: 'string' },
+    fromProvider: { type: 'string' },
+    toProvider: { type: 'string' },
+    interrupted: { type: 'string' },
+    failoverCount: { type: 'number' },
+    trigger: { type: 'string' },
+  },
+  required: ['childId', 'agentId', 'fromProvider', 'toProvider', 'interrupted', 'failoverCount', 'trigger'],
+}
+/** agent_close 结果：closed[] 的 item 字段必须与 closeChild 返回值严格一致 */
+export const AGENT_CLOSE_OUTPUT_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    closed: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          childId: { type: 'string' },
+          agentId: { type: 'string' },
+          closing: { type: 'string' },
+          // v1.12.35：close 同时取消 pending 换档时标记（可选；不声明会被宿主判 INVALID_TOOL_OUTPUT）
+          handoffCancelled: { type: 'boolean' },
+        },
+        required: ['childId', 'agentId', 'closing'],
+      },
+    },
+  },
+  required: ['closed'],
+}
+
 export function apply(ctx, config = {}) {
   const dshHome = process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
   const dataDir = path.join(dshHome, 'data', 'dsh-agent-dispatch')
@@ -923,20 +964,7 @@ export function apply(ctx, config = {}) {
       required: ['childId'],
     },
     output: {
-      schema: {
-        type: 'object',
-        additionalProperties: false,
-        properties: {
-          childId: { type: 'string', description: 'The new replacement subagent id (a direct child of this session).' },
-          agentId: { type: 'string' },
-          fromProvider: { type: 'string' },
-          toProvider: { type: 'string' },
-          interrupted: { type: 'string' },
-          failoverCount: { type: 'number' },
-          trigger: { type: 'string' },
-        },
-        required: ['childId', 'agentId', 'fromProvider', 'toProvider', 'interrupted', 'failoverCount', 'trigger'],
-      },
+      schema: AGENT_FAILOVER_OUTPUT_SCHEMA,
       render: (_args, value) => [
         {
           type: 'text',
@@ -961,7 +989,7 @@ export function apply(ctx, config = {}) {
   toolDisposers.push(registerTool({
     name: 'agent_close',
     description:
-      'Close one or more subagent threads so they are never reused again and their resident resources are recycled promptly. Call this when you are sure a thread is done (work accepted, exploration concluded, feature verified) and no further follow-up will target it. Pass childId (a durable child id returned by agent_dispatch) to close one subagent, or agentId to close all idle subagents of that agent in this session. Running subagents are not interrupted — they lose reuse eligibility and are recycled when their current task settles. ACP-backed subagents (deveco etc.) keep their background process until the product-subagents idle timeout (idleTimeoutMs, default 10 min) recycles it; this call releases the in-process relay immediately.',
+      'Close one or more subagent threads so they are never reused again and their resident resources are recycled promptly. Call this when you are sure a thread is done (work accepted, exploration concluded, feature verified) and no further follow-up will target it. Pass childId (a durable child id returned by agent_dispatch) to close one subagent — including a running one: it is not interrupted, it loses reuse eligibility and its pending failover request is cancelled. Pass agentId to close only the idle subagents of that agent in this session (running ones are left untouched; use childId to target a running thread explicitly). ACP-backed subagents (deveco etc.) keep their background process until the product-subagents idle timeout (idleTimeoutMs, default 10 min) recycles it; this call releases the in-process relay immediately.',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -977,26 +1005,7 @@ export function apply(ctx, config = {}) {
       },
     },
     output: {
-      schema: {
-        type: 'object',
-        additionalProperties: false,
-        properties: {
-          closed: {
-            type: 'array',
-            items: {
-              type: 'object',
-              additionalProperties: false,
-              properties: {
-                childId: { type: 'string' },
-                agentId: { type: 'string' },
-                closing: { type: 'string' },
-              },
-              required: ['childId', 'agentId', 'closing'],
-            },
-          },
-        },
-        required: ['closed'],
-      },
+      schema: AGENT_CLOSE_OUTPUT_SCHEMA,
       render: (_args, value) => [
         {
           type: 'text',

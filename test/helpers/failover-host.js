@@ -56,6 +56,8 @@ export function makeCase(script, opts = {}) {
     failoverMode = 'auto',
     notifyWaitMs = 60,
     failoverWaitMs = 5000,
+    /** v1.12.35：测试"start 进行中 close"竞态——返回 promise 时 startContinuable 会挂起 */
+    startGate = null,
   } = opts
   const dispatcherRef = { current: null }
   const state = {
@@ -189,6 +191,10 @@ export function makeCase(script, opts = {}) {
   }
 
   const runTurn = async (child) => {
+    // v1.12.35：宿主语义——被 interrupt 的 child 不再执行任务，按 aborted 结算。
+    // 没有这一条，fake host 会无视 interrupt 继续 settleOk，M1 的"已回收替补"用例
+    // 即使 abort 未真正止损也会绿。
+    if (child.interrupted) { endTurn(child, 'aborted', null); return }
     const step = script[child.provider]
     if (!step) { endTurn(child, 'error', null); return }
     if (step.hold) await step.hold
@@ -225,6 +231,11 @@ export function makeCase(script, opts = {}) {
         const provider = spec.provider === 'spawn'
           ? (spec.request.agentOptions?.provider ?? 'spawn')
           : spec.provider
+        // v1.12.35：允许测试在 start 的 await 窗口内插入 close（复现 M1 竞态）
+        if (typeof startGate === 'function') {
+          const pendingGate = startGate(id, provider)
+          if (pendingGate && typeof pendingGate.then === 'function') await pendingGate
+        }
         state.dispatches.push({
           childId: id,
           parentId,

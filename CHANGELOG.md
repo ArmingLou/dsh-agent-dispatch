@@ -1,3 +1,100 @@
+## 1.12.35（2026-12-18）
+
+> 一句话：**close 之后 pending 换档不得复活任务** —— 修掉「`agent_close` 后约 90s，插件自动换档又派了一个同任务线程」的竞态。
+> 现场实证：子代理 `failed before it finished` → 主代理 `agent_close(旧 childId)` → `agent_children` 确认无 running 替补 →
+> 手动 `agent_dispatch` 新线程；约 90 秒后又出现第二个同任务线程并行。
+>
+> 第四轮终审补充：close **运行中** child 只在 per-entry 上留下关闭标记、不删 `activeChildren`；同会话重派会清理
+> 旧代际 key，若不按 entry 状态/代际复核，旧 child 稍后失败仍会派第三条线程。该轮同时把阻塞/幂等状态
+> 全部改为**会话作用域**键。
+
+### 现场与根因
+
+1. `handleSubmitFailoverNotify()` 发「🔁 换档待决」信号后挂 `setTimeout(..., notifyWaitMs)`（默认 90000ms），
+   超时回调直接 `handoff()`；**不检查** child 是否已被 close/作废。
+2. `closeChild()` 只做 `#markKeySuperseded()` 与池/活跃登记清理，**未清理 `this.handoffs` 的 pending 记录、
+   未释放其 promise / 定时器**（旧档还会永远挂在阻塞的 `product_submit` 上）。
+3. `#runHandoff()` / `handoff()` 只在失败当下通过 `#createHandoffRecord()` 查过一次 `#canFailover`，
+   时间推进后状态变化（close/完成）无人复核。
+4. 换档替补 `dispatch(..., failoverFrom=...)` 刻意跳过 `idemKey` 的 superseded 短路，
+   于是被 close 作废的 key 仍能被替补复活。
+
+### 改动
+
+| 位置 | 改动 |
+| --- | --- |
+| `package.json` | `version` 1.12.34 → **1.12.35** |
+| `lib/dispatch.js`（`#createHandoffRecord()`） | 记录 `idempotencyKey`，使换档链能复核任务 key 状态 |
+| `lib/dispatch.js`（`#settleHandoff()`） | 支持传入 `record` 兜底（表中已删也能兑现，避免悬挂） |
+| `lib/dispatch.js`（新增 `#handoffCancelled()`） | 换档二次自检：child 不在 `activeChildren` / 任务 key 已 `superseded` / 已完成 ⇒ 取消 |
+| `lib/dispatch.js`（`#runHandoff()`） | 入口二次自检：命中即兑现 rendezvous（`cancelled:true`）并返回，绝不派替补 |
+| `lib/dispatch.js`（`handleSubmitFailoverNotify()`） | 超时回调在 `handoff()` 前同样自检，命中即作废 rendezvous |
+| `lib/dispatch.js`（`handoff()`） | 公共入口二次自检：迟到的手动换档也不得复活已关闭任务 |
+| `lib/dispatch.js`（`#handoffRefusalReason()`） | 已关闭/已完成给出准确原因，而不是"没有待交接请求" |
+| `lib/dispatch.js`（`closeChild()`） | 关闭目标 child 时取消其 pending 换档并兑现 rendezvous（`held.promise` settle ⇒ `finally` 清定时器） |
+| `lib/dispatch.js`（`dispatch()`） | `failoverFrom` 时也检查 `supersededKeys`（物理闸），作废任务任何路径都无法被替补复活 |
+| `lib/dispatch.js`（`#retryOnChildFailure()`） | 增加 `blockedByTaskState` 闸 + 透传 `idempotencyKey` |
+| `lib/dispatch.js`（`#runHandoff()` 派发后） | `await dispatch()` 返回后复核 `#handoffCancelled()`；命中则 `#abortReplacement()` 回收刚创建的替补（interrupt + 摘账本）并结算 cancelled |
+| `lib/dispatch.js`（`handoff()` 出参） | 取消分支改为 **throw**（`#awaitHandoffRun`）；严禁把 `cancelled` 对象作为工具返回值（`agent_failover` output schema 是 `additionalProperties:false`，会触发 `INVALID_TOOL_OUTPUT`） |
+| `lib/dispatch.js`（取消结算语义） | 取消/作废一律用 `exhausted:true` + `cancelled:true`（不再用 `timedOut`），避免 product-submit 拼出"请调用 agent_failover"的误导文案 |
+| `lib/dispatch.js`（`closeChild()` agentId 模式） | 按文档只关闭**闲置**线程（跳过 `activeChildren` 中运行中的），不再误取消运行中线程的 pending 换档 |
+| `lib/dispatch.js`（`closeChild()`） | 清理该 child 的 `handoffsDone` 备忘；返回/日志增加 `handoffCancelled` 标记；池条目补 `task`/`idempotencyKey` 快照（close-after-settle 可正确作废） |
+| `lib/dispatch.js`（`#markKeySuperseded()`） | 同时标记**文本哈希与幂等键**（此前二选一，另一 key 的换档可漏网） |
+| `lib/dispatch.js`（`dispatch()` 新代际） | 被接受的手动派发调用 `#clearStaleTaskState()`：清掉上一代 `close`/完成遗留的 key，使重派后的新线程重新拥有换档能力；换档链（`failoverFrom`/`nestedFailover`）不清 |
+| `lib/dispatch.js`（`#failoverBlockReason()`） | 作废/完成给出准确原因，不再误报"同任务已有活跃兄弟线程" |
+| `lib/dispatch.js`（`purgeParent()` / `dispose()`） | 按父会话清理 `supersededKeys`/`doneKeys`（新增 `keyParents` 归属索引）；卸载时清空全部 keyed 状态 |
+| `index.js` | `agent_failover` / `agent_close` 的 output schema 提为**具名导出**（`AGENT_FAILOVER_OUTPUT_SCHEMA` / `AGENT_CLOSE_OUTPUT_SCHEMA`）；`closed[]` item 增加可选 `handoffCancelled: boolean`（否则 close 返回值会触发 `INVALID_TOOL_OUTPUT`） |
+| `lib/dispatch.js`（`#settleHandoff()`） | 传入 record 时要求它就是表里那一条；表里已被新 record 替换时直接返回，绝不误删/误兑现新 record |
+| `lib/dispatch.js`（`#abortReplacement()`） | 回收替补时：恢复 `byAgent` 给仍在运行的旧档、恢复 `idemIndex` 为 `superseded`/`done`、统一走 `#dropChainTopology`、interrupt 失败留痕并注明宿主局限 |
+| `lib/dispatch.js`（`#retryOnChildFailure()`） | 被作废/完成时 **throw**（让调用方兑现 waiter/裁决通道）；`await dispatch()` 后二次自检并 `#abortReplacement()` 回收；换档池条目补 `task`/`idempotencyKey` 快照 |
+| `lib/dispatch.js`（`#clearStaleTaskState()`） | 清 key 时同步兑现同代际 pending 换档（防旧定时器复活）、并清 `keyParents` |
+| `lib/dispatch.js`（`closeChild()`） | 关闭替补时清掉以其它 child 为键、`result.childId` 指向它的 `handoffsDone` 备忘 |
+| `lib/dispatch.js`（`dispatch()` / `followup()`） | 新代际手动派发与定向续聊都使该 child 的旧换档备忘失效 |
+| `lib/dispatch.js`（`#clearStaleTaskState()`） | **按父会话隔离**（第三轮 Major）：只 settle 同 `parentSessionId` 的 pending、只清本会话（或无归属）的 key；跳过已开始执行的 handoff（`rec.run`） |
+| `lib/dispatch.js`（`#runHandoff()`） | 派发后复核同时检查 `record.redeemed`（被其它路径结算时也回收替补，杜绝"已 cancelled 却记成功"） |
+| `lib/dispatch.js`（`closeChild()`） | 历史/活跃目标展开真实条目（带 `task`/`idempotencyKey`），fresh 线程 close-after-settle 也能正确作废 |
+| `lib/dispatch.js`（`onChildEnd()`） | `completedFresh` 补 `task`/`idempotencyKey` 快照 |
+| `lib/dispatch.js`（`followup()`） | 换档备忘失效移到**投递成功之后**（投递失败不丢备忘） |
+| `lib/dispatch.js`（`markUnknownPermission()`） | deny 风暴自动关闭与 `agent_close` 清理面一致（作废 key / 取消 handoff / 清备忘、缓冲、拓扑、byAgent） |
+| `lib/dispatch.js`（`#abortReplacement()`） | 清理 `pendingSubmitFailures`；`byAgent` 无旧档时还回同 Agent 的存活兄弟；JSDoc 补 `{previousChildId}` |
+| `index.js` | `agent_close` 描述与实现对齐（agentId 只关闲置；childId 可精确关运行中线程） |
+| `lib/dispatch.js`（`closeChild()`） | 运行中目标置 `entry.closedByParent`；`#canFailover` / `#retryOnChildFailure` / `#handoffCancelled` 以 entry 标记为第一道闸 |
+| `lib/dispatch.js`（`#clearStaleTaskState()`） | 不清「旧代际仍有可运行 entry（`closedByParent`）」的任务 key；入口改为显式作用域比较（null 会话也独立） |
+| `lib/dispatch.js`（导出 `sessionScopedKey()` / `sessionScope()`） | `supersededKeys` / `doneKeys` / `keyParents` / `idemIndex` 全部按父会话存储；跨会话同名任务、同幂等键互不影响 |
+| `lib/dispatch.js`（新增 `taskGenerations` + `entry.generation`） | 手动派发开启新代际；`#handoffCancelled` / `#canFailover` / `#retryOnChildFailure` 用代际 token 复核 in-flight 替补 |
+| `lib/dispatch.js`（`#abortReplacement()`） | 幂等键恢复顺序：superseded → done（查 `doneKeys`）→ 旧档仍活跃则 active → 否则删除绑定（不再一律标 done） |
+| `lib/dispatch.js`（`purgeParent()`） | 同步清理该会话的 `idemIndex` 与 `taskGenerations` |
+| `lib/dispatch.js`（`closeChild()`） | 清理 `pendingSubmitFailures`；byAgent 还回同 Agent 存活兄弟（运行中无兄弟时保留自身索引） |
+| `lib/dispatch.js`（`markUnknownPermission()`） | deny 风暴关闭补齐池条目/释放定时器删除与 `#drainChild`（与 closeChild 对齐） |
+| `lib/dispatch.js`（`followup()`） | 冷恢复 active entry 补 `task`/`idempotencyKey`；显式续聊池条目同步刷新 `task`/幂等键 |
+| `test/failover-close-pending.test.js`（新增） | 23 条回归用例（含第三、四轮补充 8 条），`test/helpers/failover-host.js` 增加 `startGate` 且 interrupt 后不再执行任务 |
+
+### 回归用例（新增 23 条）
+
+1. notify-then-auto 等待期内 close → 越过 `notifyWaitMs` 也不派替补，rendezvous 已结算（`cancelled:true`）
+2. notify 等待期内 close → 不换档，旧档只结算一次且文案说明"已关闭"
+3. close 后手动 `agent_failover` 被拒（自解释原因），且不派替补
+4. 作废 key 的换档 dispatch 被物理闸拦截（`failoverFrom` 也遵守 `supersededKeys`）
+5. 对照组：未 close 时超时自动换档仍正常派一个同级替补（不误伤正常流程）
+6. start 进行中 close → 已创建的替补被 interrupt 并移出账本（不留第二线程）
+7. `agent_close({agentId})` 只关闲置，运行中且 pending 换档的 child 不受影响
+8. `agent_failover` 成功结果具备 schema 必填字段、无额外字段
+9. 取消路径必须 throw（工具层拿不到非法出参）
+10. close 后重派同一任务（无幂等键）恢复换档能力（不被旧代际标记锁死）
+11. close 清理 `handoffsDone`；`purgeParent`（真实 close 产生的 key）只清本会话的作废/完成 key
+12. `agent_close` 出参契约：`closed[]` 字段全部在真实 schema 中声明（含 `handoffCancelled`）
+13. start 竞态 + 幂等键：被回收替补的 key 恢复为 `superseded`，同 key 重派抛错
+14. 关闭替补后，对旧失败档的 `agent_failover` 不得返回旧成功备忘
+15. 跨会话同名任务：B 会话重派不得取消 A 会话的 pending 换档
+16. 回合外兜底换档的 start 竞态：close 后回收替补，并把 `byAgent` 还回存活兄弟
+17. 被回收替补的幂等键：任务已完成时恢复为 `done`（而非 `superseded`）
+18. 同会话重派同任务（未 close）：上一代 pending 换档当场结算为 `cancelled`
+19. 同一幂等键跨会话互不串：B 不拿 A 的 child，A 的 close 不挡 B
+20. A 会话 close 同文本任务，不得挡住 B 会话的换档
+21. 关闭运行中的旧 child 后同会话重派：旧 child 稍后失败不得再派 L3（entry 标记 + key 保留）
+22. 替补被回收且任务未完成未作废：幂等绑定不得被误标 `done`
+23. 换档 start 进行中父代理重派同任务：旧代际替补按 generation token 回收
+
 ## 1.12.34（2026-12-01）
 
 > 一句话：**显式幂等键 + 换档完成/作废自检** —— 修掉「同一任务被反复派发、多个同角色线程并行跑同一件事」。

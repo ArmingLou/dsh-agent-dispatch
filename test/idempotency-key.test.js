@@ -19,7 +19,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { Dispatcher, dedupKey, blockedByTaskState } from '../lib/dispatch.js'
+import { Dispatcher, dedupKey, blockedByTaskState, sessionScopedKey } from '../lib/dispatch.js'
 
 function makeHarness() {
   const startCalls = []
@@ -120,7 +120,7 @@ describe('v1.12.34 换档自检（完成 / 作废）', () => {
     const first = await dispatcher.dispatch(parentAgent, 'senior-dev', t, { idempotencyKey: 'ddl-v2' })
     dispatcher.onChildEnd(first.childId, 'completed', '完成')
 
-    const entry = { childId: 'other-child', agentId: 'senior-dev', task: t, provider: 'p', idempotencyKey: 'ddl-v2' }
+    const entry = { childId: 'other-child', agentId: 'senior-dev', task: t, provider: 'p', idempotencyKey: 'ddl-v2', parentSessionId: 'parent-1' }
     assert.equal(blockedByTaskState(entry, dispatcher), true, '任务已完成或已作废 ⇒ 必须阻塞换档')
   })
 
@@ -130,9 +130,9 @@ describe('v1.12.34 换档自检（完成 / 作废）', () => {
     const first = await dispatcher.dispatch(parentAgent, 'senior-dev', t)
     dispatcher.onChildEnd(first.childId, 'completed', '完成')
 
-    const entry = { childId: 'other-child-2', agentId: 'senior-dev', task: t, provider: 'p' }
+    const entry = { childId: 'other-child-2', agentId: 'senior-dev', task: t, provider: 'p', parentSessionId: 'parent-1' }
     assert.equal(blockedByTaskState(entry, dispatcher), true, '任务已完成或已作废 ⇒ 必须阻塞换档')
-    assert.ok(dispatcher.doneKeys.has(dedupKey('senior-dev', t)))
+    assert.ok(dispatcher.doneKeys.has(sessionScopedKey('parent-1', dedupKey('senior-dev', t))))
   })
 
   it('已被 close 作废 ⇒ #canFailover 返回 false', async () => {
@@ -140,7 +140,7 @@ describe('v1.12.34 换档自检（完成 / 作废）', () => {
     const first = await dispatcher.dispatch(parentAgent, 'senior-dev', '任务壬', { idempotencyKey: 'cancelled-v1' })
     await dispatcher.closeChild(parentAgent, { childId: first.childId })
 
-    const entry = { childId: 'other-child-3', agentId: 'senior-dev', task: '任务壬', provider: 'p', idempotencyKey: 'cancelled-v1' }
+    const entry = { childId: 'other-child-3', agentId: 'senior-dev', task: '任务壬', provider: 'p', idempotencyKey: 'cancelled-v1', parentSessionId: 'parent-1' }
     assert.equal(blockedByTaskState(entry, dispatcher), true, '任务已完成或已作废 ⇒ 必须阻塞换档')
   })
 })
