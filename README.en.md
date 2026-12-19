@@ -303,6 +303,37 @@ Key mechanics (v1.11.24):
   `failoverInTurn: false`, the plugin falls back to post-settlement failover — which
   also dispatches a **sibling** replacement.
 
+### Duplicate-task guard (v1.12.36, plan 3)
+
+The host's per-child settlement notice cannot be suppressed from a plugin, so this plugin only guards its
+own ledger — the goal being that one task never ends up with two subagent threads running in parallel:
+
+- **idempotencyKey ↔ failover index** (`failoverByKey`): a failing route registers a `pending` entry; a
+  successfully dispatched replacement turns it into `done` with `newChildId`. Re-dispatching the same key
+  after the old thread failed/ended returns the pending-decision hint, awaits the in-flight handoff, or
+  returns the existing replacement — it never creates a third thread. When there is no replacement (last
+  route failed) explicit re-dispatch is still allowed.
+- **Pending failover threads cannot be continued**: `agent_followup` / `agent_dispatch(childId=old)` throw
+  with the replacement id or an `agent_failover` hint while the old thread waits for a decision. This is
+  different from re-dispatching the same key: `agent_dispatch(task, idempotencyKey=sameKey)` (without
+  `childId`) does **not** throw while the failover is pending; it returns a `deduped: true`
+  "failover pending" hint instead. Follow-ups that would already be rerouted to a live chain slot are
+  allowed.
+- **Post-dispatch live-sibling check**: `#runHandoff` and the post-settlement fallback re-check
+  `activeTasks` after `await dispatch()`; a live sibling for the same task text makes the plugin abort the
+  just-created replacement (interrupt + ledger removal) instead of leaving two threads.
+- **`agent_children` is additive**: each row now carries `failoverPending` and `replacementChildId`
+  (`null` when none).
+- **Retrying/re-dispatching a failed task must reuse the original `idempotencyKey`** (or continue the
+  replacement via `agent_children.replacementChildId`). A new key + `reuse: 'fresh'` is treated as a
+  **new task** and is not mutually exclusive with the old task's replacement; the "at most one thread per
+  task" guarantee holds only within the same key (or the replacement-continuation) semantics.
+
+> Known limit: the host may still deliver the settlement notice of an aborted replacement (the plugin
+> cannot suppress it), but the replacement is gone from the ledger and the failover chain. Also:
+> explicit `reuse: 'fresh'` + a new idempotency key is treated as a deliberately new task and is not
+> blocked (see Known boundaries #4).
+
 ### Related configuration
 
 | Key | Type | Default | Meaning |
@@ -349,6 +380,16 @@ Key mechanics (v1.11.24):
    back to a dead product session and trigger another round of failover. If rerouting fails it
    falls back to the original target, and only throws when both paths fail — **never silently
    dropped**.
+
+
+4. **"At most one thread per task" is bounded by idempotency-key/replacement semantics.** The plugin
+   can only recognise "the same task" inside its own ledger: the same explicit `idempotencyKey`, or the
+   same agent + task text matching an automatic failover replacement. If the parent dispatches again with
+   a **new** `idempotencyKey` and `reuse: 'fresh'`, the plugin accepts it as a **new task** even when the
+   old task's replacement is still running — that is the explicit `fresh` contract, and a hard guarantee
+   would require changing it (high risk, not done in this release). To retry/re-dispatch a failed task,
+   reuse the original `idempotencyKey`, or continue the replacement via
+   `agent_children.replacementChildId`.
 
 ### Cost and boundaries
 

@@ -1,3 +1,76 @@
+## 1.12.36（2026-12-19）
+
+> 一句话：**插件侧「同任务至多一条线程」兜底（方案3）** —— 修掉「旧线程失败后父级立即续聊旧 childId，
+> 同时兜底换档又建替补，导致两条资深开发并行写同一文件域」。
+> 不改宿主、不改 delivery、不抑制宿主结算通知：全部收敛在插件账本。
+
+### 改动
+
+| 位置 | 改动 |
+| --- | --- |
+| `package.json` | `version` 1.12.35 → **1.12.36** |
+| `lib/dispatch.js`（构造器 `failoverByKey`） | 幂等键 → 换档态索引（pending/done + `newChildId`） |
+| `lib/dispatch.js`（`dispatch()` 幂等短路） | 旧线程已结束时同 key 重派 ⇒ 返回待决提示 / await 进行中换档 / 返回已完成替补；无替补才允许显式重派 |
+| `lib/dispatch.js`（`followup()`） | pending failover 的旧线程禁止续聊（可改投到活跃档的调用放行），错误含替补/`agent_failover` 指引 |
+| `lib/dispatch.js`（`listChildren()`） | 每行新增 `failoverPending` / `replacementChildId`（additive） |
+| `lib/dispatch.js`（`#runHandoff()` / `#retryOnChildFailure()`） | `await dispatch()` 后复核同任务活跃兄弟；命中即 `#abortReplacement()` 回收替补并记日志 |
+| `index.js`（`agent_children`） | 出参 schema 与渲染同步补两个换档字段；描述说明 pending 旧线程不可续聊 |
+| `test/failover-idem-replacement.test.js` | 新增 11 个用例：字段、续聊拒绝、同 key 四态、两条复核路径、close 清理 |
+| `test/helpers/failover-host.js` | 增加 `failoverInTurn` 选项（测试结算后兜底换档） |
+
+### 索引维护点
+
+`#createHandoffRecord`（pending）→ `#runHandoff` 成功（done）→ `#settleHandoff` 未交接（清除）/
+`#abortReplacement` / `closeChild` / `followup` 新代际 / `#clearStaleTaskState` / `purgeParent` /
+`dispose`。任何一处遗漏都会让同 key 重派拿到过期替补或被误判去重。
+
+### 终审阻断项修复（同日）
+
+- **Blocker 1：替补失败后 `failoverByKey` 停在 `done` ⇒ 同 key 重派被吞并返回假成功。**
+  - `#settleHandoff()`：无 rendezvous 的结算（替补**自己**失败/完成，表里没有它的
+    record）不再早退，统一清掉指向该 child 的换档索引。
+  - `#resolveIdemFailover()` 的 `done` 分支不再只看 `state==='done' && newChildId`：
+    仅当替补仍在 `activeChildren`、或该 key 在 `idemIndex` 中真正 `done` 时才短路；
+    否则清索引并返回 `null`（允许同 key 重派新建）。
+- **Blocker 2：`#findLiveSibling()` 的 `activeTasks` 键不含父会话作用域 ⇒ 跨会话误杀。**
+  命中前校验 `activeChildren.get(cid).parentSessionId`；`#canFailover()` 的同任务兄弟
+  判定同样按会话过滤。两个调用点（`#runHandoff` / `#retryOnChildFailure`）传所属父会话。
+- **Medium 1（TOCTOU）**：`dispatch()` 在 `await #resolveIdemFailover()` 之后**重读**
+  `idemIndex`，期间发生的 `agent_close`（→ `superseded`）优先于陈旧 `active` 快照。
+- **Medium 2（索引卫生）**：`#runHandoff()` 的 raced 分支与失败分支显式
+  `#forgetFailoverKey()`，不再把 pending 记录留在永远不会兑现的 claim 上。
+- **Medium 3**：`#retryOnChildFailure()` 兜底派发成功后也写 `failoverByKey` 的
+  `done`（此前只有 `#runHandoff` 写，混合路径会指向上一跳死替补）。
+- **测试**：`test/failover-idem-replacement.test.js` 由 11 条扩到 23 条——新增
+  「整条链失败后同 key 重派必须新建」「陈旧 done 记录不得吞重派」「跨会话活兄弟
+  不得误杀（handoff / 兜底两条路径）」「await 期间 close 的 TOCTOU」；并把原先手工
+  删 `activeChildren` 固化错误语义的用例改为"替补真正完成才去重"。
+- **文档**：README「同任务并发兜底」明确"替补本身失败/结束且任务未完成"同样允许
+  同 key 重派；`done` 记录只在替补仍存活或 key 已真正完成时短路。
+
+### 终审 Major/Minor 收口（同日，第二轮）
+
+- **Major 1（start 窗口互斥）**：新增 `replacementsInFlight`（失败档 childId → 正在派替补的
+  in-flight 意图），在 `#runHandoff` / `#retryOnChildFailure` 的 `await dispatch()` **之前**
+  同步登记；`followup()`、定向 `dispatch(childId=旧)`、同 key 重派（`#resolveIdemFailover`）与
+  手动新派发入口统一查询，覆盖「替补仍挂在 `startContinuable` 内、尚未登记
+  `activeChildren/activeTasks`」的盲区。另加反向守卫 `#findLiveReplacement`：替补已登记后
+  父级再手动派同任务文本，直接返回该替补而不是新建。
+- **Major 2（语义边界）**：README / README.en 的「同任务至多一条线程」明确为
+  **同一 `idempotencyKey`（或续聊 `replacementChildId`）语义内**；新 key + `reuse:'fresh'`
+  被视为新任务，本版不做硬拦截。`agent_dispatch` / `agent_followup` 工具描述同步该边界，
+  并修正「同 key 重派在 pending failover 时返回 deduped 提示、而不是抛错」的表述。
+- **Minor 1（测试可转红）**：新增 4 条回归用例，分别钉死 raced 分支索引清理、换档失败
+  分支索引清理、兜底换档成功写 `done`、`#canFailover` 的父会话过滤（已逐条做移除代码的
+  变异验证：移除对应实现后用例确实转红）。另有 Major 1 的 2 条排序窗口用例与 Minor 2 的
+  1 条默认复用用例，合计新增 7 条（11 → 23）。
+- **Minor 2**：整链失败同 key 重派用例改为默认 `reuse:'auto'`，断言「不被吞且实际投递
+  （续聊或新建）」；显式 `fresh` 场景另保留断言。
+- **Minor 3**：`#runHandoff` 先 `#migrateWaiter()` 再写 `done` 索引，避免迁移抛错时
+  `done` 已清而替补仍存活。
+- **Minor 4**：`agent_followup` 工具描述同步「pending failover 被拒」；`failoverByKey`
+  不含 `promise` 死字段（in-flight promise 只存在于 `replacementsInFlight` 意图）。
+
 ## 1.12.35（2026-12-18）
 
 > 一句话：**close 之后 pending 换档不得复活任务** —— 修掉「`agent_close` 后约 90s，插件自动换档又派了一个同任务线程」的竞态。

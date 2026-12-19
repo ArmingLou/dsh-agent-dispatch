@@ -332,6 +332,40 @@ Agent 的 `routes` 是一条有序的互备链。某一档失败时本插件会�
   清理，回合照常结束，`inTurnChain` 拦住二次换档）。对接更旧版本或 `failoverInTurn: false` 时，
   退回结算后兜底换档，它**同样派同级替补**。
 
+### 同任务并发兜底（v1.12.36，方案3）
+
+宿主的 per-child 结算通知无法从插件侧拦截（宿主 `notifySettlement` 无条件发出），因此本插件只在
+**插件侧账本**上做安全兜底，目标是不出现「同一任务两条子代理线程并行写同一文件域」：
+
+- **幂等键 ↔ 换档索引**：显式 `idempotencyKey` 的失败档建立 pending 换档时登记
+  `failoverByKey`，替补创建成功后转为 `done`（记录 `newChildId`）。同一 key 在旧线程
+  失败/结束之后再次 `agent_dispatch`：
+  - 换档仍在等父级决定（`notify` / 未启动）⇒ 返回「换档待决」提示，**不新建第三条线程**，
+    引导父级走 `agent_failover` 或 `agent_children`；
+  - 换档执行中 ⇒ `await` 同一条 claim，返回替补 `childId`；
+  - 替补已创建且仍存活 ⇒ 直接返回替补 `childId`，不再派发；
+  - 没有替补（末档失败），或**替补本身也失败/已结束且任务未完成**（整条链走完）⇒
+    保持原语义，允许父级用同一 key 显式重派。`done` 记录只有在替补仍存活、或该 key
+    已在 `idemIndex` 中真正 `done` 时才会短路。
+- **pending failover 的旧线程禁止续聊**：`agent_followup` / `agent_dispatch(childId=旧)` 在
+  旧线程等待换档决定时直接**抛错**，并在错误里给出替补 `childId` 或 `agent_failover` 指引；
+  注意与同 key 重派的区别：`agent_dispatch(task, idempotencyKey=同 key)`（**不带** `childId`）
+  在换档仍待决时**不抛错**，而是返回 `deduped: true` 的「换档待决」提示。本来就会被改投到
+  链上活跃档的追加消息不受影响。
+- **派发后活兄弟复核**：`#runHandoff` 与结算后兜底换档在 `await dispatch()` 返回后复查
+  `activeTasks` 中是否出现同任务文本的活跃兄弟；命中即回收刚创建的替补（interrupt +
+  账本摘除）并记录日志，不产生并行线程。
+- **`agent_children` 增加换档态**（additive）：每行新增 `failoverPending`（该线程是否在等待
+  换档决定）与 `replacementChildId`（已派出的替补，找不到为 `null`）。渲染文本同步标注
+  `failoverPending → 替补`。
+- **重试/重派失败任务必须复用原 `idempotencyKey`**（或按 `agent_children.replacementChildId`
+  续聊替补）。新 key + `reuse: 'fresh'` 按**新任务**处理，插件不会把它与旧任务的替补互斥；
+  「同任务至多一条线程」的保证只在同一幂等键（或复用替补）的语义内成立。
+
+> 已知边界：替补被回收时宿主仍可能向主代理投递它被停止的结算通知（插件无法抑制），
+> 但它已不在插件账本/换档链里，不会再与存活线程并行执行任务。另：显式 `reuse: 'fresh'`
+> + 新幂等键被视为用户明确要求的新任务，插件不做同任务拦截（见「已知边界」第 4 条）。
+
 ### 相关配置
 
 | 配置项 | 类型 | 默认 | 说明 |
@@ -370,6 +404,15 @@ Agent 的 `routes` 是一条有序的互备链。某一档失败时本插件会�
    本插件额外做了**改投**：追加消息若落在链上已失败的档，改投到链上**当前活跃的那一档**
    （`followup()` 里的 `#liveHopFor`），避免消息绕回已经挂掉的产品会话再触发一轮换档；
    改投失败则回落到原目标，两条路径都失败才上抛——**任何情况下都不静默丢弃**。
+
+
+4. **「同任务至多一条线程」以幂等键/替补语义为界。** 插件只能在自己维护的账本里
+   识别「同一任务」：显式 `idempotencyKey` 相同，或同 Agent + 同任务文本命中了自动换档
+   替补。父代理若用**新的** `idempotencyKey` 且 `reuse: 'fresh'` 重新 `agent_dispatch`，
+   插件会按**新任务**受理，即使旧任务的替补仍在运行——这是 `fresh` 的显式语义，本版
+   不做硬拦截（硬保证需要改变 `fresh` 的既有契约，风险高，未在本轮实施）。重试/重派
+   失败任务请复用原 `idempotencyKey`，或用 `agent_children` 返回的 `replacementChildId`
+   续聊替补。
 
 ### 代价与边界
 

@@ -56,6 +56,8 @@ export function makeCase(script, opts = {}) {
     failoverMode = 'auto',
     notifyWaitMs = 60,
     failoverWaitMs = 5000,
+    /** v1.12.36：关掉回合内握手，专门测试结算后兜底换档（#retryOnChildFailure） */
+    failoverInTurn = true,
     /** v1.12.35：测试"start 进行中 close"竞态——返回 promise 时 startContinuable 会挂起 */
     startGate = null,
   } = opts
@@ -300,7 +302,7 @@ export function makeCase(script, opts = {}) {
   const dataDir = mkdtempSync(join(tmpdir(), 'dispatch-failover-'))
   const dispatcher = new Dispatcher({
     ctx, registry, dataDir, idleReleaseMs: 0,
-    failoverMode, notifyWaitMs, failoverWaitMs,
+    failoverMode, notifyWaitMs, failoverWaitMs, failoverInTurn,
   })
   dispatcherRef.current = dispatcher
 

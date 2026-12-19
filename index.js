@@ -788,7 +788,8 @@ export function apply(ctx, config = {}) {
   toolDisposers.push(registerTool({
     name: 'agent_dispatch',
     description:
-      'Dispatch a task to a pre-configured agent agent (a continuable subagent with a fixed agent persona, its own context, and its own model route). Use this when the task falls in an agent\'s domain — requirement analysis, code review, production debugging, SQL analysis. Reuse is automatic and context-aware (v1.5.1): a task that continues the agent\'s previous work (continuation wording like 继续/追加/continue, or shared files/terms) is sent to the same subagent via send_message with full context; an independent new task spawns a fresh subagent. Dispatch returns immediately with a durable child id; the result arrives as a subagent notice when the agent finishes.',
+      'Dispatch a task to a pre-configured agent agent (a continuable subagent with a fixed agent persona, its own context, and its own model route). Use this when the task falls in an agent\'s domain — requirement analysis, code review, production debugging, SQL analysis. Reuse is automatic and context-aware (v1.5.1): a task that continues the agent\'s previous work (continuation wording like 继续/追加/continue, or shared files/terms) is sent to the same subagent via send_message with full context; an independent new task spawns a fresh subagent. Dispatch returns immediately with a durable child id; the result arrives as a subagent notice when the agent finishes. '
+      + 'v1.12.36 — retrying or re-dispatching a failed task MUST reuse the original idempotencyKey, or continue the existing replacement via agent_children.replacementChildId; a new key + reuse:\'fresh\' is treated as a deliberately NEW task and will not be deduplicated against the old task\'s replacement.',
     parameters: {
       type: 'object',
       properties: {
@@ -820,7 +821,7 @@ export function apply(ctx, config = {}) {
         idempotencyKey: {
           type: 'string',
           description:
-            "v1.12.34: stable idempotency key for this logical task (e.g. 'fix-schema-v3'). Dispatch is short-circuited when a child with the same key is already ACTIVE (returns the existing childId without spawning) or DONE (returns the child that finished the work); a key that was closed by agent_close is marked SUPERSEDED, and re-dispatching it throws — pass a new key if the task genuinely needs to run again. Unlike the automatic text-hash dedupe, this key survives wording changes, so always pass one for long or retried tasks. Omit to keep the legacy task-text-hash behaviour.",
+            "v1.12.34: stable idempotency key for this logical task (e.g. 'fix-schema-v3'). Dispatch is short-circuited when a child with the same key is already ACTIVE (returns the existing childId without spawning) or DONE (returns the child that finished the work); a key that was closed by agent_close is marked SUPERSEDED, and re-dispatching it throws — pass a new key if the task genuinely needs to run again. When the old thread failed and a failover replacement exists, the same key returns a 'failover pending' deduped hint or the replacement's childId instead of creating another thread. Unlike the automatic text-hash dedupe, this key survives wording changes, so always pass one for long or retried tasks. Omit to keep the legacy task-text-hash behaviour.",
         },
       },
       required: ['agentId', 'task'],
@@ -850,7 +851,7 @@ export function apply(ctx, config = {}) {
   toolDisposers.push(registerTool({
     name: 'agent_children',
     description:
-      'List the subagent threads of the current session: each entry has childId (usable as agent_dispatch childId for targeted continuation), agentId, the recent task labels, and status (running = working now, idle = resident and free, ready = session persisted, cold-resume on reuse). Call this when you need to continue a specific older thread whose subagent is not the most recent one, or when you lost track of the child ids.',
+      'List the subagent threads of the current session: each entry has childId (usable as agent_dispatch childId for targeted continuation), agentId, the recent task labels, and status (running = working now, idle = resident and free, ready = session persisted, cold-resume on reuse). v1.12.36 also reports failover state per thread: failoverPending = this thread is a failed route waiting for a failover decision (do NOT send it follow-ups; call agent_failover or talk to its replacement), replacementChildId = the replacement child already dispatched for it (null if none). Call this when you need to continue a specific older thread whose subagent is not the most recent one, when you lost track of the child ids, or before retrying a task after a failure.',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -876,8 +877,11 @@ export function apply(ctx, config = {}) {
                 agentId: { type: 'string' },
                 taskLabels: { type: 'array', items: { type: 'string' } },
                 status: { type: 'string' },
+                // v1.12.36（方案3）：换档态（additive）
+                failoverPending: { type: 'boolean' },
+                replacementChildId: { oneOf: [{ type: 'string' }, { type: 'null' }] },
               },
-              required: ['childId', 'agentId', 'taskLabels', 'status'],
+              required: ['childId', 'agentId', 'taskLabels', 'status', 'failoverPending', 'replacementChildId'],
             },
           },
         },
@@ -888,7 +892,12 @@ export function apply(ctx, config = {}) {
           type: 'text',
           text: value.children.length
             ? value.children
-                .map((c) => `  ${c.childId} · ${c.agentId} [${c.status}] · ${(c.taskLabels || []).join(' → ')}`)
+                .map((c) => {
+                  const fo = c.failoverPending
+                    ? ` · failoverPending${c.replacementChildId ? ` → ${c.replacementChildId}` : ''}`
+                    : (c.replacementChildId ? ` · replacement ${c.replacementChildId}` : '')
+                  return `  ${c.childId} · ${c.agentId} [${c.status}]${fo} · ${(c.taskLabels || []).join(' → ')}`
+                })
                 .join('\n')
             : '当前会话没有可续聊的子代理线程',
         },
@@ -907,7 +916,8 @@ export function apply(ctx, config = {}) {
   toolDisposers.push(registerTool({
     name: 'agent_followup',
     description:
-      'Send a follow-up message to a live agent child subagent started earlier via agent_dispatch. The agent keeps its full conversation context, so state only what is new. Use this to ask the same agent another question or give it more information.',
+      'Send a follow-up message to a live agent child subagent started earlier via agent_dispatch. The agent keeps its full conversation context, so state only what is new. Use this to ask the same agent another question or give it more information. '
+      + 'v1.12.36 — throws while the target thread is a failed route waiting for a failover decision (its work is being taken over by a replacement); in that case read agent_children for replacementChildId and talk to the replacement, or call agent_failover first.',
     parameters: {
       type: 'object',
       properties: {
